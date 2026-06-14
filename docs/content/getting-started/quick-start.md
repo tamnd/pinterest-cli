@@ -4,25 +4,36 @@ description: "Fetch your first record with pin."
 weight: 30
 ---
 
-Once `pin` is on your `PATH`, fetch a page. The argument is the path
-of the page on pinterest.com (everything after the host), or a full URL:
+Once `pin` is on your `PATH`, look up a board. A reference is whatever you have:
+a bare id, a full `pinterest.com` URL, a `user/slug` board path, or an
+`@handle`.
 
 ```bash
-pin page <path>
+pin board show pinterestman/ball-is-life
 ```
 
 By default you get an aligned table. Ask for JSON when you want to pipe it:
 
 ```bash
-$ pin page <path> -o json
+$ pin board show pinterestman/ball-is-life -o json
 [
   {
-    "id": "<path>",
-    "url": "https://pinterest.com/<path>",
-    "title": "<path>",
-    "body": "..."
+    "id": "...",
+    "name": "ball is life",
+    "slug": "ball-is-life",
+    "url": "https://www.pinterest.com/pinterestman/ball-is-life/",
+    "owner": "pinterestman",
+    "pins": 0,
+    "followers": 0
   }
 ]
+```
+
+Profiles work the same way, by username or `@handle`:
+
+```bash
+pin user show pinterestman
+pin user boards pinterestman --limit 5 --fields name,pins,followers
 ```
 
 ## Shape the output
@@ -30,25 +41,23 @@ $ pin page <path> -o json
 The same flags work on every command:
 
 ```bash
-pin page <path> --fields id,url        # keep only these columns
-pin page <path> --template '{{.Body}}' # just the body text
-pin page <path> -o jsonl | jq .url     # one object per line, into jq
+pin user show pinterestman --fields username,followers,boards
+pin board show pinterestman/ball-is-life --template '{{.Name}} ({{.Followers}})'
+pin user boards pinterestman -o jsonl | jq .name
 ```
 
-`-o` takes `table`, `json`, `jsonl`, `csv`, `tsv`, `url`, or `raw`. Left to
-`auto`, it prints a table to a terminal and JSONL into a pipe, so the same
+`-o` takes `auto`, `table`, `json`, `jsonl`, `csv`, `tsv`, `url`, or `raw`. Left
+to `auto`, it prints a table to a terminal and JSONL into a pipe, so the same
 command reads well by hand and parses cleanly downstream. See
 [output formats](/reference/output/) for the full contract.
 
-## Follow the links
+## Resolve a reference offline
 
-`links` lists the pages a page links to, and each one is a path you can fetch in
-turn:
+The `ref` commands classify and build references with no network call:
 
 ```bash
-pin links <path> -n 10                 # the first ten links
-pin links <path> -o url                # just the URLs
-pin links <path> -o url | head -3 | xargs -n1 pin page
+pin ref id https://www.pinterest.com/pin/123456/ -o json   # -> {kind: pin, id: 123456}
+pin ref url user alice                                       # the canonical profile URL
 ```
 
 ## Serve it instead
@@ -57,15 +66,15 @@ The same operations are available over HTTP and to agents over MCP:
 
 ```bash
 pin serve --addr :7777 &
-curl -s 'localhost:7777/v1/page/<path>'          # NDJSON, one record per line
-pin mcp                                # MCP over stdio: page, links
+curl -s 'localhost:7777/v1/board/show/pinterestman/ball-is-life'   # NDJSON
+pin mcp                                                            # MCP over stdio
 ```
 
-## What to build next
+## A note on empty feeds
 
-This scaffold ships one example type, `page`, wired end to end so the whole
-chain works today. To make it really about pinterest, model the records you
-care about in `pinterest/` and declare their operations in
-`pinterest/domain.go`. Each one you add shows up as a command here, a route
-under `serve`, and a tool under `mcp`, with no extra wiring. The
-[guides](/guides/) cover the common jobs.
+The metadata commands above (`board show`, `user show`, `user boards`) return
+data from any network. The pin-grid feeds (`search`, `related`, `topic`,
+`trending`, `board pins`, `user pins`, `get`) can come back empty from a
+datacenter or cloud IP because of Pinterest's anti-bot measures. When a feed is
+withheld, `pin` exits with no results (exit 3) rather than fabricating. See
+[troubleshooting](/reference/troubleshooting/).
