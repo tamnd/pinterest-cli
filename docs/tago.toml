@@ -1,0 +1,10 @@
+title       = "pin"
+baseURL     = "https://pinterest-cli.tamnd.com/"
+description = "Crawl public Pinterest pins, boards, and users into structured records"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/pinterest-cli"
