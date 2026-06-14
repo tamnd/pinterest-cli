@@ -2,8 +2,8 @@ package pinterest
 
 import (
 	"context"
-	"net/url"
-	"strings"
+	"errors"
+	"time"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
@@ -17,11 +17,8 @@ import (
 // exactly as a database/sql program enables a driver with `import _
 // "github.com/lib/pq"`. The init below registers it; the host then dereferences
 // pinterest:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone pin binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// Domain also builds the standalone pin binary (see cli.NewApp), so the binary
+// and a host share one source of truth.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the pinterest driver. It carries no state; the per-run client is
@@ -32,19 +29,30 @@ type Domain struct{}
 // the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
-		Scheme: "pinterest",
-		Hosts:  []string{Host},
-		Identity: kit.Identity{
-			Binary: "pin",
-			Short:  "Crawl public Pinterest pins, boards, and users into structured records",
-			Long: `Crawl public Pinterest pins, boards, and users into structured records
+		Scheme:   "pinterest",
+		Aliases:  []string{"pin"},
+		Hosts:    []string{Host, "pinterest.com"},
+		Identity: Identity(),
+	}
+}
 
-pin reads public pinterest data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
-			Repo: "https://github.com/tamnd/pinterest-cli",
-		},
+// Identity is the fixed description of the pinterest CLI, shared by the domain
+// and the standalone composition root so help and version read the same
+// everywhere.
+func Identity() kit.Identity {
+	return kit.Identity{
+		Binary: "pin",
+		Short:  "Crawl public Pinterest pins, boards, and users into structured records",
+		Long: `pin reads public Pinterest data the way a logged-out browser does:
+a pin and its related feed, a search, a board and its pins and
+sections, a user and their saved pins and boards, a topic feed, and
+the trending interests. No API key, no login, nothing to run
+alongside it. It returns records as a table, JSON, JSONL, CSV, TSV,
+or URLs, and serves the same operations over HTTP and MCP.
+
+pin is an independent tool and is not affiliated with Pinterest.`,
+		Site: BaseURL,
+		Repo: "https://github.com/tamnd/pinterest-cli",
 	}
 }
 
@@ -53,121 +61,196 @@ key, nothing to run alongside it.`,
 // enumerates a parent resource's members and answers `ant ls`.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
+	app.CommandGroup("read", "Read public Pinterest data")
+	app.CommandGroup("board", "Read a board, its pins, and its sections")
+	app.CommandGroup("user", "Read a profile, its saved pins, and its boards")
+	app.CommandGroup("ref", "Resolve references to ids and URLs (offline)")
 
-	// Resolver op: one record per id, the home of `pin page` and
-	// `ant get pinterest://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// Pins.
+	kit.Handle(app, kit.OpMeta{
+		Name: "get", Group: "read", Single: true,
+		Summary: "Show one pin by id or URL",
+		URIType: "pin", Resolver: true,
+		Args: []kit.Arg{{Name: "ref", Help: "pin id or pinterest.com/pin URL"}},
+	}, getPin)
 
-	// List op: members of a page, the home of `pin links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// pinterest://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name: "search", Group: "read",
+		Summary: "Search Pinterest for pins",
+		URIType: "pin",
+		Args:    []kit.Arg{{Name: "query", Help: "search query"}},
+	}, search)
+
+	kit.Handle(app, kit.OpMeta{
+		Name: "related", Group: "read",
+		Summary: "Pins related to a given pin",
+		URIType: "pin",
+		Args:    []kit.Arg{{Name: "ref", Help: "pin id or pinterest.com/pin URL"}},
+	}, related)
+
+	kit.Handle(app, kit.OpMeta{
+		Name: "topic", Group: "read",
+		Summary: "Pins under a topic (interest) slug",
+		URIType: "pin",
+		Args:    []kit.Arg{{Name: "slug", Help: "interest slug, e.g. home-decor"}},
+	}, topic)
+
+	kit.Handle(app, kit.OpMeta{
+		Name: "trending", Group: "read",
+		Summary: "The trending interest topics",
+		URIType: "topic",
+	}, trending)
+
+	// Board: metadata, its pins, its sections.
+	kit.Handle(app, kit.OpMeta{
+		Name: "show", Parent: "board", Single: true,
+		Summary: "Show one board's metadata",
+		URIType: "board", Resolver: true,
+		Args: []kit.Arg{{Name: "ref", Help: "board URL or user/slug path"}},
+	}, getBoard)
+
+	kit.Handle(app, kit.OpMeta{
+		Name: "pins", Parent: "board",
+		Summary: "List a board's pins",
+		URIType: "pin",
+		Args:    []kit.Arg{{Name: "ref", Help: "board URL or user/slug path"}},
+	}, boardPins)
+
+	kit.Handle(app, kit.OpMeta{
+		Name: "sections", Parent: "board",
+		Summary: "List a board's sections",
+		URIType: "section",
+		Args:    []kit.Arg{{Name: "ref", Help: "board URL or user/slug path"}},
+	}, boardSections)
+
+	// User: metadata, saved pins, boards.
+	kit.Handle(app, kit.OpMeta{
+		Name: "show", Parent: "user", Single: true,
+		Summary: "Show one profile's metadata",
+		URIType: "user", Resolver: true,
+		Args: []kit.Arg{{Name: "name", Help: "username, @handle, or profile URL"}},
+	}, getUser)
+
+	kit.Handle(app, kit.OpMeta{
+		Name: "pins", Parent: "user",
+		Summary: "List a user's saved pins",
+		URIType: "pin",
+		Args:    []kit.Arg{{Name: "name", Help: "username, @handle, or profile URL"}},
+	}, userPins)
+
+	kit.Handle(app, kit.OpMeta{
+		Name: "boards", Parent: "user",
+		Summary: "List a user's public boards",
+		URIType: "board",
+		Args:    []kit.Arg{{Name: "name", Help: "username, @handle, or profile URL"}},
+	}, userBoards)
+
+	// Reference tools (offline).
+	kit.Handle(app, kit.OpMeta{
+		Name: "id", Parent: "ref", Single: true,
+		Summary: "Classify a reference into its (kind, id)",
+		Args:    []kit.Arg{{Name: "ref", Help: "any Pinterest URL, path, handle, or id"}},
+	}, classifyRef)
+
+	kit.Handle(app, kit.OpMeta{
+		Name: "url", Parent: "ref", Single: true,
+		Summary: "Build the canonical URL for a (kind, id)",
+		Args: []kit.Arg{
+			{Name: "kind", Help: "pin, board, user, or topic"},
+			{Name: "id", Help: "the id or slug for that kind"},
+		},
+	}, buildURL)
 }
 
 // newClient builds the client from the host-resolved config, so a host and the
 // standalone binary pace and identify themselves the same way.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
-	if cfg.UserAgent != "" {
-		c.UserAgent = cfg.UserAgent
-	}
+	return ClientFromConfig(cfg), nil
+}
+
+// ClientFromConfig maps the framework config onto a pinterest.Config and returns
+// a client.
+func ClientFromConfig(cfg kit.Config) *Client {
+	pc := DefaultConfig()
 	if cfg.Rate > 0 {
-		c.Rate = cfg.Rate
+		pc.Delay = cfg.Rate
 	}
-	if cfg.Retries > 0 {
-		c.Retries = cfg.Retries
+	if cfg.Retries >= 0 {
+		pc.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		pc.Timeout = cfg.Timeout
 	}
-	return c, nil
-}
-
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
-
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
-}
-
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
-	Client *Client `kit:"inject"`
-}
-
-// --- handlers ---
-
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
+	if ua := cfg.Extra["user-agent"]; ua != "" {
+		pc.UserAgent = ua
+	} else if cfg.UserAgent != "" {
+		pc.UserAgent = cfg.UserAgent
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
-			return err
+	pc.CacheDir = cfg.CacheDir
+	pc.NoCache = cfg.NoCache
+	if ttl := cfg.Extra["cache-ttl"]; ttl != "" {
+		if d, err := time.ParseDuration(ttl); err == nil {
+			pc.CacheTTL = d
 		}
 	}
-	return nil
+	pc.Refresh = cfg.Extra["refresh"] == "true"
+	return NewClient(pc)
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
+// Defaults seeds the framework baseline with pinterest's own values, so an unset
+// --rate or --timeout uses the pinterest default rather than the generic kit
+// one. It is passed to kit.New via kit.WithDefaults.
+func Defaults(c *kit.Config) {
+	def := DefaultConfig()
+	c.Rate = def.Delay
+	c.Retries = def.Retries
+	c.Timeout = def.Timeout
+	c.UserAgent = def.UserAgent
+}
 
-// Classify turns any accepted input — a bare path or a full pinterest.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// Classify turns any accepted input into the canonical (type, id), so `ant
+// resolve` and `ant url` touch no network.
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
+	r := Classify(input)
+	if r.Kind == "unknown" {
 		return "", "", errs.Usage("unrecognized pinterest reference: %q", input)
 	}
-	return "page", id, nil
+	return r.Kind, r.ID, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	u := URLFor(uriType, id)
+	if u == "" {
 		return "", errs.Usage("pinterest has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	return u, nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr translates a library error into a kit error so the exit code matches
+// the rest of the fleet: a missing entity reads as "not found" (exit 6), a
+// throttle as "rate limited" (exit 5), and a login wall as "need auth" (exit 4).
 func mapErr(err error) error {
-	return err
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return errs.NotFound("%s", err.Error())
+	case errors.Is(err, ErrRateLimited):
+		return errs.RateLimited("%s", err.Error())
+	case errors.Is(err, ErrBlocked):
+		return errs.NeedAuth("%s", err.Error())
+	default:
+		return err
+	}
+}
+
+// limitOr returns the operator's --limit when set, else the command's own
+// default fetch count.
+func limitOr(limit, def int) int {
+	if limit > 0 {
+		return limit
+	}
+	return def
 }

@@ -11,5 +11,6 @@ packages (deb, rpm, apk), a multi-arch container image on GHCR, and entries for
 the package managers. Binaries are pure Go, so there is nothing to install
 alongside them.
 
-No releases yet. Cut the first one with `git tag v0.1.0 && git push --tags`,
-then add a page here.
+- **v0.1.0**: the first release. Read commands for pins, boards, users, topics,
+  and trending interests; the offline `ref` tools; the shared output contract;
+  the `serve` and `mcp` surfaces; and the `pinterest://` resource-URI driver.

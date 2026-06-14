@@ -1,10 +1,15 @@
-// Package pinterest is the library behind the pin command line:
-// the HTTP client, request shaping, and the typed data models for pinterest.
+// Package pinterest is the library behind the pin command line: the HTTP
+// client, the Pinterest resource API, the page bootstrap parser, and the typed
+// records every command emits.
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// Pinterest serves its public data two ways. Board and user pages embed a JSON
+// blob (__PWS_DATA__) that carries the entity and its first grid of pins, parsed
+// in bootstrap.go. Everything that paginates (search, related pins, a board's
+// feed, a topic's feed) is read from the resource API: GET
+// /resource/<Name>Resource/get/ with the request encoded in a `data` query
+// parameter, handled in resource.go. Both work for a logged-out reader. The
+// client warms up a csrftoken from the public homepage, the handshake a browser
+// makes before its first XHR, not a login.
 package pinterest
 
 import (
@@ -12,49 +17,89 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
+	"net/http/cookiejar"
+	"net/url"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to pinterest. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "pin/dev (+https://github.com/tamnd/pinterest-cli)"
-
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at pinterest.com; change it once you
-// know the real endpoints you want to read.
-const Host = "pinterest.com"
-
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
-
-// Client talks to pinterest over HTTP.
+// Client talks to Pinterest over HTTP. It holds a cookie jar so the csrftoken
+// obtained at warmup rides along on every resource call, paces requests, retries
+// the transient failures, and caches response bodies on disk.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
+	Delay     time.Duration
+	Retries   int
 
-	last time.Time
+	cache   *cache
+	refresh bool
+
+	mu     sync.Mutex
+	last   time.Time
+	csrf   string
+	warmed bool
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+// NewClient builds a client from cfg. The cookie jar is required: the warmup
+// request deposits the csrftoken cookie that later resource calls echo back in
+// the X-CSRFToken header.
+func NewClient(cfg Config) *Client {
+	jar, _ := cookiejar.New(nil)
+	c := &Client{
+		HTTP:      &http.Client{Timeout: cfg.Timeout, Jar: jar},
+		UserAgent: cfg.UserAgent,
+		Delay:     cfg.Delay,
+		Retries:   cfg.Retries,
+		refresh:   cfg.Refresh,
 	}
+	if c.UserAgent == "" {
+		c.UserAgent = DefaultUserAgent
+	}
+	// --refresh keeps the cache (so it is rewritten) but skips reads. --no-cache
+	// drops it entirely.
+	if !cfg.NoCache {
+		c.cache = newCache(cfg.CacheDir, cfg.CacheTTL)
+	}
+	return c
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// warmup makes the one homepage request that seeds the cookie jar with a
+// csrftoken. It runs at most once per client. A warmup failure is reported, so a
+// blanket block surfaces on the first call rather than as a confusing decode
+// error later.
+func (c *Client) warmup(ctx context.Context) error {
+	c.mu.Lock()
+	done := c.warmed
+	c.mu.Unlock()
+	if done {
+		return nil
+	}
+	if _, err := c.fetch(ctx, BaseURL+"/", false, ""); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.warmed = true
+	if u, err := url.Parse(BaseURL + "/"); err == nil {
+		for _, ck := range c.HTTP.Jar.Cookies(u) {
+			if ck.Name == "csrftoken" {
+				c.csrf = ck.Value
+			}
+		}
+	}
+	return nil
+}
+
+// fetch performs one paced, retried, cached GET. json selects the Accept and the
+// XHR headers a resource call needs; referer is set on resource calls so the
+// request looks like it came from the page it reads.
+func (c *Client) fetch(ctx context.Context, rawURL string, json bool, referer string) ([]byte, error) {
+	if !c.refresh {
+		if b, ok := c.cache.get(rawURL); ok {
+			return b, nil
+		}
+	}
 	var lastErr error
 	for attempt := 0; attempt <= c.Retries; attempt++ {
 		if attempt > 0 {
@@ -64,8 +109,9 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			case <-time.After(backoff(attempt)):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		body, retry, err := c.do(ctx, rawURL, json, referer)
 		if err == nil {
+			c.cache.put(rawURL, body)
 			return body, nil
 		}
 		lastErr = err
@@ -73,16 +119,30 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, lastErr
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, rawURL string, json bool, referer string) (body []byte, retry bool, err error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	if json {
+		req.Header.Set("Accept", "application/json, text/javascript, */*, q=0.01")
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("X-Pinterest-PWS-Handler", "www/[username].js")
+		if c.csrf != "" {
+			req.Header.Set("X-CSRFToken", c.csrf)
+		}
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+	} else {
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	}
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -90,10 +150,18 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		// fall through to read the body
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return nil, true, ErrRateLimited
+	case resp.StatusCode >= 500:
 		return nil, true, fmt.Errorf("http %d", resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
+	case resp.StatusCode == http.StatusForbidden:
+		return nil, false, ErrBlocked
+	case resp.StatusCode == http.StatusNotFound:
+		return nil, false, ErrNotFound
+	default:
 		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
 	}
 
@@ -104,12 +172,15 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	return b, false, nil
 }
 
-// pace blocks until at least Rate has passed since the previous request.
+// pace blocks until at least Delay has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Delay <= 0 {
+		c.last = time.Now()
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.Delay - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
@@ -123,78 +194,14 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on pinterest.com. It is a stand-in for the typed records you
-// will model from the real pinterest endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `pin cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
-}
-
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
-	if err != nil {
+// page fetches one HTML page after warming the session. It backs the reads that
+// take their metadata from the embedded bootstrap blob (a board, a user).
+func (c *Client) page(ctx context.Context, path string) ([]byte, error) {
+	if err := c.warmup(ctx); err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+	return c.fetch(ctx, BaseURL+path, false, "")
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
-	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	return s
-}
+// ClearCache removes the on-disk cache. It backs `pin cache clear`.
+func (c *Client) ClearCache() error { return c.cache.clear() }
